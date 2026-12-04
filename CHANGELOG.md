@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.8](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/compare/v0.8.7...v0.8.8) (2026-12-04)
+
+
+### Bug Fixes
+
+* avoid on the fly caching of packages by rattler when handling pinfile-derived package urls ([#52](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/issues/52)) ([af496f5](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/commit/af496f5528207c7adb60cc850f4d3469d04adb32))
+
 ## [0.8.7](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/compare/v0.8.6...v0.8.7) (2026-11-02)
 
 
