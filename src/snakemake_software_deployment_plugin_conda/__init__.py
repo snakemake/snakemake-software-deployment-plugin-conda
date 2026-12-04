@@ -1,4 +1,6 @@
+import asyncio
 import copy
+import hashlib
 import importlib.metadata
 import inspect
 import json
@@ -15,6 +17,7 @@ from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from typing import Any
+from urllib.parse import urldefrag, urlsplit
 
 import aiofiles
 import httpx
@@ -22,7 +25,7 @@ import yaml
 from rattler import VirtualPackage, install, solve
 from rattler.match_spec import MatchSpec
 from rattler.platform import Platform
-from rattler.repo_data import Gateway, RepoDataRecord
+from rattler.repo_data import RepoDataRecord
 from rattler.shell import ActivationVariables, Shell, activate
 from snakemake_interface_common.exceptions import WorkflowError
 from snakemake_interface_software_deployment_plugins import (
@@ -39,7 +42,7 @@ from snakemake_interface_software_deployment_plugins.settings import (
 )
 
 from snakemake_software_deployment_plugin_conda.pinfiles import (
-    get_match_specs_from_conda_pinfile,
+    get_urls_from_conda_pinfile,
 )
 
 __version__ = importlib.metadata.version("snakemake-software-deployment-plugin-conda")
@@ -332,39 +335,43 @@ class Env(PinnableEnvBase, CacheableEnvBase, DeployableEnvBase, EnvBase):
             pass
         return channels
 
+    def _existing_pinfile(self) -> Path | None:
+        assert self.spec.pinfile is not None
+        assert self.spec.pinfile.cached is not None
+        pinfile = (
+            self.spec.pinfile.cached
+            if self.spec.pinfile.cached.exists()
+            else self.pinfile
+        )
+        return pinfile if pinfile.exists() else None
+
     async def _package_records(self) -> list[RepoDataRecord]:
         if self._package_records_cache is None:
             assert isinstance(self.spec, EnvSpec)
-            assert self.spec.pinfile is not None
-            assert self.spec.pinfile.cached is not None
             assert self.spec.envfile is not None
 
-            pinfile = (
-                self.spec.pinfile.cached
-                if self.spec.pinfile.cached.exists()
-                else self.pinfile
-            )
-
-            platforms = self._platforms()
-            channels = self.channels(platforms)
-
-            if pinfile.exists():
-                gateway = Gateway()
-                records = list(
-                    chain.from_iterable(
-                        await gateway.query(
-                            sources=channels,
-                            platforms=platforms,
-                            specs=list(get_match_specs_from_conda_pinfile(pinfile)),
-                            recursive=False,
-                        )
+            pinfile = self._existing_pinfile()
+            if pinfile is not None:
+                records = []
+                for url in get_urls_from_conda_pinfile(pinfile):
+                    spec = MatchSpec.from_url(url)
+                    archive_url, _ = urldefrag(url)
+                    asset = url_to_asset_name(url)
+                    archive = self.get_cache_asset_path(asset)
+                    await asyncio.to_thread(
+                        validate_pinned_archive, archive, spec.md5, spec.sha256
                     )
-                )
+                    record = await RepoDataRecord.from_package_archive(archive)
+                    record.url = archive_url
+                    record.md5 = spec.md5
+                    record.sha256 = spec.sha256
+                    records.append(record)
                 self._package_records_cache = records
             else:
+                platforms = self._platforms()
                 self._package_records_cache = list(
                     await solve(
-                        sources=channels,
+                        sources=self.channels(platforms),
                         # The specs to solve for
                         specs=self.conda_specs,
                         # Virtual packages define the specifications of the environment
@@ -379,6 +386,12 @@ class Env(PinnableEnvBase, CacheableEnvBase, DeployableEnvBase, EnvBase):
         return PINFILE_SUFFIX
 
     async def pin(self) -> None:
+        pinfile = self._existing_pinfile()
+        if pinfile is not None:
+            if not self.pinfile.exists() or not pinfile.samefile(self.pinfile):
+                await asyncio.to_thread(shutil.copyfile, pinfile, self.pinfile)
+            return
+
         records = await self._package_records()
         async with aiofiles.open(self.pinfile, "w") as f:
             await f.write("@EXPLICIT\n")
@@ -387,17 +400,24 @@ class Env(PinnableEnvBase, CacheableEnvBase, DeployableEnvBase, EnvBase):
 
     async def get_cache_assets(self) -> Iterable[str]:
         if self._cache_assets is None:
-            self._cache_assets = {
-                record_to_asset_name(record): record
-                for record in await self._package_records()
-            }
+            pinfile = self._existing_pinfile()
+            if pinfile is not None:
+                urls = list(get_urls_from_conda_pinfile(pinfile))
+                self._cache_assets = {
+                    url_to_asset_name(url): urldefrag(url)[0] for url in urls
+                }
+            else:
+                self._cache_assets = {
+                    record_to_asset_name(record): record.url
+                    for record in await self._package_records()
+                }
         return self._cache_assets.keys()
 
     async def cache_asset(self, asset: str, to_path: Path) -> None:
         assert self._cache_assets is not None, (
             "bug: get_cache_assets must be called before cache_asset"
         )
-        record = self._cache_assets[asset]
+        url = self._cache_assets[asset]
 
         # Conda packages can be large and may legitimately take longer than
         # HTTPX's five-second default between response chunks. Match Conda's
@@ -405,7 +425,7 @@ class Env(PinnableEnvBase, CacheableEnvBase, DeployableEnvBase, EnvBase):
         # bound for stalled transfers.
         async with (
             httpx.AsyncClient(timeout=60.0) as http_client,
-            http_client.stream("GET", record.url) as response,
+            http_client.stream("GET", url) as response,
         ):
             response.raise_for_status()
             async with aiofiles.open(to_path, "wb") as f:
@@ -505,10 +525,9 @@ class Env(PinnableEnvBase, CacheableEnvBase, DeployableEnvBase, EnvBase):
         # module).
         assert self.spec.envfile is not None
 
-        records = await self._package_records()
-
         assert self.is_cacheable()
         assets = await self.get_cache_assets()
+        records = await self._package_records()
         staged_path = self.deployment_prefix / "staged_packages"
         staged_path.mkdir(parents=True, exist_ok=True)
         for asset in assets:
@@ -608,5 +627,27 @@ class Env(PinnableEnvBase, CacheableEnvBase, DeployableEnvBase, EnvBase):
         shutil.rmtree(self.deployment_path)
 
 
+def url_to_asset_name(url: str) -> str:
+    return urlsplit(url).path.rsplit("/", 1)[-1]
+
+
 def record_to_asset_name(record: RepoDataRecord) -> str:
     return record.url.split("/")[-1]
+
+
+def validate_pinned_archive(
+    archive: Path, md5: bytes | None, sha256: bytes | None
+) -> None:
+    if sha256 is not None:
+        algorithm, expected = "sha256", sha256
+    elif md5 is not None:
+        algorithm, expected = "md5", md5
+    else:
+        return
+
+    with archive.open("rb") as f:
+        actual = hashlib.file_digest(f, algorithm).digest()
+    if actual != expected:
+        raise WorkflowError(
+            f"{algorithm} checksum mismatch for cached package {archive}"
+        )

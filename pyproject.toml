@@ -78,3 +78,9 @@ build = { cmd = "python -m build", description = "Build the package into the dis
 check-build = { cmd = "python -m twine check dist/*", depends-on = [
   "build",
 ], description = "Check that the package can be uploaded", default-environment = "publish" }
+
+[tool.pyrefly]
+project-includes = [
+    "**/*.py*",
+    "**/*.ipynb",
+]
