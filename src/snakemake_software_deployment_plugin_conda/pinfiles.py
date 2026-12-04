@@ -4,8 +4,8 @@ from pathlib import Path
 from rattler.match_spec import MatchSpec
 
 
-def get_match_specs_from_conda_pinfile(path: Path) -> Generator[MatchSpec, None, None]:
-    """Open given conda pinfile and yield its entries as rattler match spec strings."""
+def get_urls_from_conda_pinfile(path: Path) -> Generator[str, None, None]:
+    """Open a conda pinfile and yield its explicit package URLs."""
     with open(path, "r") as f:
         header = True
         for record in f:
@@ -13,4 +13,6 @@ def get_match_specs_from_conda_pinfile(path: Path) -> Generator[MatchSpec, None,
                 if record.strip() == "@EXPLICIT":
                     header = False
             else:
-                yield MatchSpec.from_url(record.strip())
+                url = record.strip()
+                MatchSpec.from_url(url)
+                yield url

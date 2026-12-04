@@ -1,7 +1,11 @@
 import asyncio
+import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess as sp
+import tarfile
 from pathlib import Path
 
 import httpx
@@ -9,6 +13,7 @@ import pytest
 from rattler import PackageRecord
 from rattler.package import BuildString
 from rattler.repo_data import RepoDataRecord
+from snakemake_interface_common.exceptions import WorkflowError
 from snakemake_interface_software_deployment_plugins import (
     EnvBase,
     EnvSpecBase,
@@ -29,6 +34,7 @@ from snakemake_software_deployment_plugin_container import Settings as Container
 from snakemake_software_deployment_plugin_conda import (
     Env,
     EnvSpec,
+    validate_pinned_archive,
 )
 
 sp.run(["pixi", "run", "-e", "publish", "check-build"], check=True)
@@ -228,6 +234,138 @@ def _repo_data_record() -> RepoDataRecord:
     )
 
 
+@pytest.mark.parametrize("with_checksum", [False, True])
+def test_pinned_packages_use_cached_archive_metadata(
+    monkeypatch, tmp_path, with_checksum
+):
+    package_name = "fixture-1.0-py_0.tar.bz2"
+    archive_path = tmp_path / package_name
+    index = json.dumps(
+        {
+            "name": "fixture",
+            "version": "1.0",
+            "build": "py_0",
+            "build_number": 0,
+            "subdir": "noarch",
+            "noarch": "python",
+            "depends": ["python >=3.8"],
+        }
+    ).encode()
+    with tarfile.open(archive_path, "w:bz2") as archive:
+        entry = tarfile.TarInfo("info/index.json")
+        entry.size = len(index)
+        archive.addfile(entry, io.BytesIO(index))
+    archive_bytes = archive_path.read_bytes()
+    checksum = hashlib.md5(archive_bytes).hexdigest()
+    url = f"https://example.test/noarch/{package_name}"
+    pinned_url = f"{url}#{checksum}" if with_checksum else url
+    pinfile = tmp_path / "source.pin.txt"
+    pinfile.write_text(f"@EXPLICIT\n{pinned_url}\n")
+    envs = [Test()._get_env(tmp_path) for _ in range(2)]
+    for env in envs:
+        env.spec.pinfile.cached = pinfile
+    requests = []
+    real_async_client = httpx.AsyncClient
+
+    def client_factory(*, timeout):
+        async def handler(request):
+            requests.append(str(request.url))
+            return httpx.Response(200, content=archive_bytes)
+
+        return real_async_client(
+            timeout=timeout, transport=httpx.MockTransport(handler)
+        )
+
+    monkeypatch.setattr(
+        "snakemake_software_deployment_plugin_conda.httpx.AsyncClient", client_factory
+    )
+
+    async def run():
+        assets = await asyncio.gather(*(env.get_cache_assets() for env in envs))
+        assert [list(entries) for entries in assets] == [[package_name], [package_name]]
+        assert requests == []
+        await asyncio.gather(*(env.managed_cache_asset(package_name) for env in envs))
+        records = await asyncio.gather(*(env._package_records() for env in envs))
+        await envs[0].pin()
+        return records
+
+    records_by_env = asyncio.run(run())
+    assert requests == [url, url]
+    for records in records_by_env:
+        assert len(records) == 1
+        record = records[0]
+        assert record.url == url
+        assert record.file_name == package_name
+        assert str(record.noarch) == 'NoArchType("python")'
+        assert record.depends == ["python >=3.8"]
+        assert record.md5 == (bytes.fromhex(checksum) if with_checksum else None)
+    assert envs[0].pinfile.read_text() == f"@EXPLICIT\n{pinned_url}\n"
+
+
+@pytest.mark.parametrize("source", ["distinct", "same", "symlink"])
+def test_pin_preserves_existing_pinfile(tmp_path, source):
+    env = Test()._get_env(tmp_path)
+    contents = b"# existing header\r\n@EXPLICIT\r\nhttps://example.test/fixture-1.0-0.conda\r\n"
+    pinfile = tmp_path / "source.pin.txt"
+    if source == "same":
+        pinfile = env.pinfile
+    pinfile.write_bytes(contents)
+    if source == "symlink":
+        env.pinfile.symlink_to(pinfile)
+    env.spec.pinfile.cached = pinfile
+
+    asyncio.run(env.pin())
+
+    assert env.pinfile.read_bytes() == contents
+
+
+def test_pinned_deploy_rejects_wrong_checksum(tmp_path):
+    package_name = "fixture-1.0-0.tar.bz2"
+    env = Test()._get_env(tmp_path)
+    pinfile = tmp_path / "source.pin.txt"
+    pinfile.write_text(
+        f"@EXPLICIT\nhttps://example.test/noarch/{package_name}#{'0' * 32}\n"
+    )
+    env.spec.pinfile.cached = pinfile
+    index = json.dumps(
+        {
+            "name": "fixture",
+            "version": "1.0",
+            "build": "0",
+            "build_number": 0,
+            "subdir": "noarch",
+            "depends": [],
+        }
+    ).encode()
+    with tarfile.open(env.get_cache_asset_path(package_name), "w:bz2") as archive:
+        entry = tarfile.TarInfo("info/index.json")
+        entry.size = len(index)
+        archive.addfile(entry, io.BytesIO(index))
+
+    with pytest.raises(WorkflowError, match="md5 checksum mismatch"):
+        asyncio.run(env.deploy())
+
+
+def test_pinned_archive_prefers_sha256(tmp_path):
+    archive = tmp_path / "package"
+    archive.write_bytes(b"package")
+    md5 = hashlib.md5(b"package").digest()
+    sha256 = hashlib.sha256(b"package").digest()
+
+    validate_pinned_archive(archive, b"wrong", sha256)
+    with pytest.raises(WorkflowError, match="sha256 checksum mismatch"):
+        validate_pinned_archive(archive, md5, b"wrong")
+
+
+def test_pinned_archive_uses_md5_when_sha256_missing(tmp_path):
+    archive = tmp_path / "package"
+    archive.write_bytes(b"package")
+    validate_pinned_archive(archive, hashlib.md5(b"package").digest(), None)
+    with pytest.raises(WorkflowError, match="md5 checksum mismatch"):
+        validate_pinned_archive(archive, b"wrong", None)
+    validate_pinned_archive(archive, None, None)
+
+
 def test_cache_asset_streams_slow_package_transfers(monkeypatch, tmp_path):
     observed = {}
     target = tmp_path / "asset"
@@ -255,7 +393,7 @@ def test_cache_asset_streams_slow_package_transfers(monkeypatch, tmp_path):
     )
     env = Test()._get_env(tmp_path)
     record = _repo_data_record()
-    env._cache_assets = {record.file_name: record}
+    env._cache_assets = {record.file_name: record.url}
 
     asyncio.run(env.cache_asset(record.file_name, target))
 
@@ -281,7 +419,7 @@ def test_deploy_copies_cached_assets_on_supported_python(monkeypatch, tmp_path):
     record = _repo_data_record()
     asset = record.file_name
     env._package_records_cache = [record]
-    env._cache_assets = {asset: record}
+    env._cache_assets = {asset: record.url}
     cache_path = env.get_cache_asset_path(asset)
     cache_path.write_bytes(b"cached-package")
     install_call = {}
