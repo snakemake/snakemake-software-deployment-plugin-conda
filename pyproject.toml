@@ -7,7 +7,7 @@ readme = "README.md"
 requires-python = ">=3.11,<4.0"
 dependencies = [
     "snakemake-interface-common>=1.23.1,<2",
-    "snakemake-interface-software-deployment-plugins>=0.21.3,<0.22",
+    "snakemake-interface-software-deployment-plugins>=0.21.4,<0.22",
     "py-rattler>=0.28.1,<0.29",
     "pyyaml>=6.0.3,<7",
     "uv>=0.13.6,<0.14",
