@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.9](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/compare/v0.8.8...v0.8.9) (2026-12-15)
+
+
+### Bug Fixes
+
+* avoid race condition during package staging ([#54](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/issues/54)) ([cbfee17](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/commit/cbfee174c7e9d3485ff573d10b4048f8e574e677))
+
 ## [0.8.8](https://github.com/snakemake/snakemake-software-deployment-plugin-conda/compare/v0.8.7...v0.8.8) (2026-12-04)
 
 
