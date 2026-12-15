@@ -439,12 +439,77 @@ def test_deploy_copies_cached_assets_on_supported_python(monkeypatch, tmp_path):
 
     asyncio.run(env.deploy())
 
+    cache_dir = install_call.pop("cache_dir")
     assert install_call == {
         "records": [record],
         "target_prefix": env.deployment_path,
-        "cache_dir": env.deployment_prefix / "staged_packages",
         "show_progress": False,
         "package": b"cached-package",
     }
+    assert cache_dir.parent == env.deployment_prefix / "staged_packages"
     assert cache_path.read_bytes() == b"cached-package"
-    assert not (env.deployment_prefix / "staged_packages" / asset).exists()
+    assert not cache_dir.exists()
+
+
+def test_concurrent_deployments_keep_staged_packages_until_install_finishes(
+    monkeypatch, tmp_path
+):
+    envs = [Test()._get_env(tmp_path) for _ in range(2)]
+    record = _repo_data_record()
+    asset = record.file_name
+    for env in envs:
+        env._package_records_cache = [record]
+        env._cache_assets = {asset: record.url}
+        env.get_cache_asset_path(asset).write_bytes(b"cached-package")
+
+    cache_dirs = []
+
+    async def run():
+        both_started = asyncio.Event()
+        first_finished = asyncio.Event()
+
+        async def fake_install(*, records, target_prefix, cache_dir, show_progress):
+            cache_dirs.append(cache_dir)
+            if len(cache_dirs) == 1:
+                await both_started.wait()
+            else:
+                both_started.set()
+                await first_finished.wait()
+            assert (cache_dir / asset).read_bytes() == b"cached-package"
+
+        monkeypatch.setattr(
+            "snakemake_software_deployment_plugin_conda.install", fake_install
+        )
+
+        async def first_deployment():
+            try:
+                await envs[0].deploy()
+            finally:
+                first_finished.set()
+
+        await asyncio.gather(first_deployment(), envs[1].deploy())
+
+    asyncio.run(run())
+    assert len(set(cache_dirs)) == 2
+    assert all(not cache_dir.exists() for cache_dir in cache_dirs)
+
+
+@pytest.mark.parametrize("fail_during", ["copy", "install"])
+def test_deploy_cleans_staging_directory_on_failure(monkeypatch, tmp_path, fail_during):
+    env = Test()._get_env(tmp_path)
+    record = _repo_data_record()
+    env._package_records_cache = [record]
+    env._cache_assets = {record.file_name: record.url}
+    if fail_during == "install":
+        env.get_cache_asset_path(record.file_name).write_bytes(b"cached-package")
+
+    async def fake_install(**kwargs):
+        raise RuntimeError("installation failed")
+
+    monkeypatch.setattr(
+        "snakemake_software_deployment_plugin_conda.install", fake_install
+    )
+    with pytest.raises(FileNotFoundError if fail_during == "copy" else RuntimeError):
+        asyncio.run(env.deploy())
+
+    assert not list((env.deployment_prefix / "staged_packages").iterdir())

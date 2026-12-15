@@ -528,31 +528,19 @@ class Env(PinnableEnvBase, CacheableEnvBase, DeployableEnvBase, EnvBase):
         assert self.is_cacheable()
         assets = await self.get_cache_assets()
         records = await self._package_records()
-        staged_path = self.deployment_prefix / "staged_packages"
-        staged_path.mkdir(parents=True, exist_ok=True)
-        for asset in assets:
-            # copy race condition free
-            fd, tmp_stage_path = tempfile.mkstemp(
-                prefix=asset, suffix=".part", dir=staged_path
-            )
-            os.close(fd)
-            # pathlib.Path.copy was added in Python 3.14, while this plugin
-            # supports Python 3.11 and newer.
-            shutil.copyfile(self.get_cache_asset_path(asset), tmp_stage_path)
-            os.replace(tmp_stage_path, staged_path / asset)
+        staging_root = self.deployment_prefix / "staged_packages"
+        staging_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=staging_root) as staging_dir:
+            staged_path = Path(staging_dir)
+            for asset in assets:
+                shutil.copyfile(self.get_cache_asset_path(asset), staged_path / asset)
 
-        try:
             await install(
                 records=records,
                 target_prefix=self.deployment_path,
                 cache_dir=staged_path,
                 show_progress=False,
             )
-        finally:
-            for asset in assets:
-                # the package archives can be removed now, since their unpacked
-                # counterparts are all present
-                (staged_path / asset).unlink()
 
         pypi_specs = [spec.replace(" ", "") for spec in self.pypi_specs]
         if pypi_specs:
